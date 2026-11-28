@@ -54,6 +54,8 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
         self.pm_target_val = 65.0   # derajat (phase margin target -> respons teredam & cepat)
         self.auto_mode_val = "LEADLAG"
 
+        # Nilai metrik real-time & Root Locus terbaru
+        self.current_max_z = 0.0
         self.last_emp_summary = "Belum dianalisis"
         self.last_rl_summary = "Belum dianalisis"
         self.last_snap_summary = "Belum ada snapshot"
@@ -86,6 +88,57 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
         self.timer.start(10)
 
         self.update_root_locus_plot()
+
+    @staticmethod
+    def calculate_step_metrics(sp_list, rpm_list, dt=TS):
+        """Menghitung metrik kinerja transien & steady-state: tr, %OS, ts, ess, ss_val, max_rpm."""
+        sp = float(sp_list[-1])
+        rpm_arr = np.array(rpm_list, dtype=float)
+        max_rpm = float(np.max(rpm_arr))
+        max_idx = int(np.argmax(rpm_arr))
+
+        tail_len = min(25, len(rpm_arr))
+        ss_val = float(np.mean(rpm_arr[-tail_len:]))
+        ess = abs(sp - ss_val)
+
+        overshoot_pct = ((max_rpm - sp) / sp) * 100.0 if sp > 0 else 0.0
+        if overshoot_pct < 0.0:
+            overshoot_pct = 0.0
+
+        # Rise Time (10% - 90% terhadap nilai steady-state)
+        if ss_val > 1.0:
+            y_10 = 0.1 * ss_val
+            y_90 = 0.9 * ss_val
+            t_10, t_90 = None, None
+            for i, val in enumerate(rpm_arr):
+                if t_10 is None and val >= y_10:
+                    t_10 = i * dt
+                if t_90 is None and val >= y_90:
+                    t_90 = i * dt
+                    break
+            rise_time = (t_90 - t_10) if (t_10 is not None and t_90 is not None) else 0.0
+        else:
+            rise_time = 0.0
+
+        # Settling Time (pita toleransi +-2% terhadap nilai steady-state)
+        band = max(0.02 * abs(ss_val), 0.5)
+        settling_idx = len(rpm_arr) - 1
+        for i in range(len(rpm_arr) - 1, -1, -1):
+            if abs(rpm_arr[i] - ss_val) > band:
+                settling_idx = min(i + 1, len(rpm_arr) - 1)
+                break
+        settling_time = settling_idx * dt
+
+        return {
+            "sp": sp,
+            "max_rpm": max_rpm,
+            "max_idx": max_idx,
+            "ss_val": ss_val,
+            "tr": rise_time,
+            "os_pct": overshoot_pct,
+            "ts": settling_time,
+            "ess": ess,
+        }
 
     def setup_tab_monitoring(self):
         layout = QtWidgets.QVBoxLayout(self.tab_monitoring)
@@ -205,12 +258,50 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
 
         layout.addWidget(ctrl_group)
 
+        # Panel Kartu Metrik Real-Time (tr, %OS, ts, ess, |z|_max) di Tab 1
+        metrics_group = QtWidgets.QGroupBox(
+            "Parameter Kinerja Sistem Real-Time (tr, %OS, ts, ess, & |z|_max)"
+        )
+        metrics_group.setStyleSheet("QGroupBox { font-weight: bold; font-size: 12px; }")
+        metrics_grid = QtWidgets.QHBoxLayout(metrics_group)
+
+        def make_metric_card(title, default_val, accent_color):
+            frame = QtWidgets.QFrame()
+            frame.setStyleSheet(
+                f"QFrame {{ background-color: #ffffff; border: 1.5px solid {accent_color}; border-radius: 6px; }}"
+            )
+            vbox = QtWidgets.QVBoxLayout(frame)
+            vbox.setContentsMargins(8, 5, 8, 5)
+            vbox.setSpacing(2)
+            lbl_title = QtWidgets.QLabel(title)
+            lbl_title.setAlignment(QtCore.Qt.AlignCenter)
+            lbl_title.setStyleSheet("color: #475569; font-size: 11px; font-weight: bold; border: none;")
+            lbl_val = QtWidgets.QLabel(default_val)
+            lbl_val.setAlignment(QtCore.Qt.AlignCenter)
+            lbl_val.setStyleSheet(f"color: {accent_color}; font-size: 15px; font-weight: bold; border: none;")
+            vbox.addWidget(lbl_title)
+            vbox.addWidget(lbl_val)
+            return frame, lbl_val
+
+        card_tr, self.lbl_metric_tr = make_metric_card("Rise Time (tr 10-90%)", "- s", "#1d4ed8")
+        card_os, self.lbl_metric_os = make_metric_card("Overshoot (%OS)", "- %", "#dc2626")
+        card_ts, self.lbl_metric_ts = make_metric_card("Settling Time (ts ±2%)", "- s", "#0f766e")
+        card_ess, self.lbl_metric_ess = make_metric_card("Steady-State Error (ess)", "- RPM", "#15803d")
+        card_zmax, self.lbl_metric_zmax = make_metric_card("Pole Maksimum (|z|_max)", "- (Stabil < 1)", "#7c3aed")
+
+        metrics_grid.addWidget(card_tr)
+        metrics_grid.addWidget(card_os)
+        metrics_grid.addWidget(card_ts)
+        metrics_grid.addWidget(card_ess)
+        metrics_grid.addWidget(card_zmax)
+
+        layout.addWidget(metrics_group)
+
         self.info_label = QtWidgets.QLabel(
-            "Status: Menunggu Data Serial... | Tipe Respon: - | Peak: - |"
-            " Steady-State Error: -"
+            "Status: Menunggu Data Serial... | Tipe Respon: - | tr: - | %OS: - | ts: - | ess: - | |z|_max: -"
         )
         self.info_label.setStyleSheet(
-            "color: #000000; font-size: 13px; font-weight: bold; padding: 7px; "
+            "color: #000000; font-size: 12.5px; font-weight: bold; padding: 6px; "
             "background-color: #e8f4f8; border: 2px solid #2b7a78; border-radius:"
             " 5px;"
         )
@@ -247,7 +338,7 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
         layout.addWidget(
             QtWidgets.QLabel(
                 "<b>Grafik 2: Captured Snapshot (Hasil Analisis Rise Time, Settling"
-                " Time, Overshoot, & e_ss)</b>"
+                " Time, Overshoot, e_ss, & |z|_max)</b>"
             )
         )
         self.plot_capture = pg.PlotWidget()
@@ -277,8 +368,7 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
 
         self.analysis_label = QtWidgets.QLabel(
             "<b>Hasil Analisis Snapshot:</b> Belum ada data yang ditangkap. Klik"
-            " tombol 'Tangkap & Bekukan' untuk melihat Rise Time, Settling Time, dan"
-            " Error."
+            " tombol 'Tangkap & Bekukan' untuk melihat tr, %OS, ts, ess, dan |z|_max."
         )
         self.analysis_label.setStyleSheet(
             "color: #000000; font-size: 12px; padding: 7px; background-color:"
@@ -679,7 +769,7 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
         else:
             self.info_label.setText(
                 f"Status: Simulasi Prediksi (Serial Offline) | Target={rpm_sp:.0f} RPM | "
-                f"Kc={kc}, alpha={alpha}, beta={beta}"
+                f"Kc={kc}, alpha={alpha}, beta={beta} | |z|_max={self.current_max_z:.4f}"
             )
 
     def analyze_empirical_stability(self):
@@ -820,6 +910,7 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
         zeros_comp = np.roots(num_comp)
         magnitudes = np.abs(roots)
         max_z = float(np.max(magnitudes)) if len(roots) > 0 else 0.0
+        self.current_max_z = max_z
 
         locus_pts = []
         k_max_sweep = max(3.0, kc * 2.5)
@@ -835,18 +926,31 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
         if max_z < 0.995:
             status_plain = "STABIL (Semua Pole di Dalam Lingkaran Satuan |z| < 1)"
             status_html = "<span style='color:#15803d;'><b>STABIL</b> (|z|_max &lt; 1)</span>"
+            z_badge = f"{max_z:.4f} (Stabil)"
+            z_color = "#15803d"
             bg_pred = "#dcfce7"
             border_pred = "#22c55e"
         elif max_z <= 1.005:
             status_plain = "STABIL MARGINAL (Pole Tepat di Lingkaran Satuan |z| ≈ 1)"
             status_html = "<span style='color:#d97706;'><b>STABIL MARGINAL</b> (|z|_max ≈ 1)</span>"
+            z_badge = f"{max_z:.4f} (Marginal)"
+            z_color = "#d97706"
             bg_pred = "#fef3c7"
             border_pred = "#f59e0b"
         else:
             status_plain = "TIDAK STABIL (Ada Pole di Luar Lingkaran Satuan |z| > 1)"
             status_html = "<span style='color:#dc2626;'><b>TIDAK STABIL</b> (|z|_max &gt; 1)</span>"
+            z_badge = f"{max_z:.4f} (Tidak Stabil)"
+            z_color = "#dc2626"
             bg_pred = "#fee2e2"
             border_pred = "#ef4444"
+
+        # Perbarui kartu metrik |z|_max langsung di Tab 1
+        if hasattr(self, "lbl_metric_zmax"):
+            self.lbl_metric_zmax.setText(z_badge)
+            self.lbl_metric_zmax.setStyleSheet(
+                f"color: {z_color}; font-size: 15px; font-weight: bold; border: none;"
+            )
 
         has_imag = any(abs(r.imag) > 1e-4 for r in roots)
         has_neg_real = any(r.real < -1e-4 for r in roots)
@@ -954,9 +1058,14 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
         self.curve_rt_rpm.setData([], [])
         self.peak_scatter_rt.setData([], [])
 
+        self.lbl_metric_tr.setText("- s")
+        self.lbl_metric_os.setText("- %")
+        self.lbl_metric_ts.setText("- s")
+        self.lbl_metric_ess.setText("- RPM")
+
         self.clear_snapshot()
         self.info_label.setText(
-            f"Status: {info_msg} | Tipe Respon: - | Peak: - | Steady-State Error: -"
+            f"Status: {info_msg} | Tipe Respon: - | tr: - | %OS: - | ts: - | ess: - | |z|_max: {self.current_max_z:.4f}"
         )
 
     def trigger_arduino_reset(self):
@@ -1017,28 +1126,38 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
             self.curve_rt_rpm.setData(self.x_data, self.rpm_data)
 
             if len(self.rpm_data) > 15:
-                current_sp = self.sp_data[-1]
-                max_rpm = max(self.rpm_data)
-                max_idx = self.rpm_data.index(max_rpm)
+                metrics = self.calculate_step_metrics(self.sp_data, self.rpm_data, TS)
+                current_sp = metrics["sp"]
+                max_rpm = metrics["max_rpm"]
+                max_idx = metrics["max_idx"]
+                steady_rpm = metrics["ss_val"]
+                rise_time = metrics["tr"]
+                overshoot_pct = metrics["os_pct"]
+                settling_time = metrics["ts"]
+                ess = metrics["ess"]
+
                 self.peak_scatter_rt.setData([self.x_data[max_idx]], [max_rpm])
 
-                steady_rpm = np.mean(self.rpm_data[-25:])
-                ess = abs(current_sp - steady_rpm)
-                overshoot_pct = (
-                    ((max_rpm - current_sp) / current_sp) * 100 if current_sp > 0 else 0
-                )
+                # Perbarui 4 kartu metrik domain waktu secara live di Tab 1
+                self.lbl_metric_tr.setText(f"{rise_time:.3f} s")
+                self.lbl_metric_os.setText(f"{overshoot_pct:.2f} %")
+                self.lbl_metric_ts.setText(f"{settling_time:.3f} s")
+                self.lbl_metric_ess.setText(f"{ess:.2f} RPM")
 
                 if overshoot_pct > 3.0:
-                    resp_type = f"Underdamped (Overshoot: {overshoot_pct:.1f}%)"
+                    resp_type = f"Underdamped ({overshoot_pct:.1f}%)"
                 elif steady_rpm < current_sp * 0.85 and self.counter > 80:
                     resp_type = "Overdamped (Lambat)"
                 else:
                     resp_type = "Critically Damped / Stabil"
 
                 self.info_label.setText(
-                    f"Status: Berjalan | Tipe Respon: <span style='color:#0044cc;'>{resp_type}</span> | "
-                    f"Peak Tertinggi: <span style='color:#cc0000;'>{max_rpm:.1f} RPM</span> | "
-                    f"Steady-State Error (e_ss): <span style='color:#006600;'>{ess:.2f} RPM</span>"
+                    f"Status: Berjalan | Tipe: <span style='color:#0044cc;'>{resp_type}</span> | "
+                    f"tr: <span style='color:#1d4ed8;'>{rise_time:.3f}s</span> | "
+                    f"%OS: <span style='color:#cc0000;'>{overshoot_pct:.2f}%</span> | "
+                    f"ts: <span style='color:#0f766e;'>{settling_time:.3f}s</span> | "
+                    f"ess: <span style='color:#006600;'>{ess:.2f} RPM</span> | "
+                    f"|z|_max: <span style='color:#7c3aed;'>{self.current_max_z:.4f}</span>"
                 )
 
                 if self.tabs.currentIndex() == 1 and self.counter % 20 == 0:
@@ -1049,38 +1168,19 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
             self.curve_cap_sp.setData(self.x_data, self.sp_data)
             self.curve_cap_rpm.setData(self.x_data, self.rpm_data)
 
-            max_rpm = max(self.rpm_data)
-            max_idx = self.rpm_data.index(max_rpm)
+            metrics = self.calculate_step_metrics(self.sp_data, self.rpm_data, TS)
+            sp = metrics["sp"]
+            max_rpm = metrics["max_rpm"]
+            max_idx = metrics["max_idx"]
+            ss_val = metrics["ss_val"]
+            rise_time = metrics["tr"]
+            overshoot_pct = metrics["os_pct"]
+            settling_time = metrics["ts"]
+            ess = metrics["ess"]
+            max_z = self.current_max_z
+
             self.peak_scatter_cap.setData([self.x_data[max_idx]], [max_rpm])
 
-            dt = TS
-            sp = self.sp_data[-1]
-            ss_val = np.mean(self.rpm_data[-25:])
-
-            overshoot_pct = ((max_rpm - sp) / sp) * 100 if sp > 0 else 0
-
-            y_10 = 0.1 * ss_val
-            y_90 = 0.9 * ss_val
-            t_10, t_90 = None, None
-            for i, val in enumerate(self.rpm_data):
-                if t_10 is None and val >= y_10:
-                    t_10 = i * dt
-                if t_90 is None and val >= y_90:
-                    t_90 = i * dt
-                    break
-            rise_time = (
-                (t_90 - t_10) if (t_10 is not None and t_90 is not None) else 0.0
-            )
-
-            band = 0.02 * ss_val
-            settling_idx = len(self.rpm_data) - 1
-            for i in range(len(self.rpm_data) - 1, -1, -1):
-                if abs(self.rpm_data[i] - ss_val) > band:
-                    settling_idx = min(i + 1, len(self.rpm_data) - 1)
-                    break
-            settling_time = settling_idx * dt
-
-            ess = abs(sp - ss_val)
             resp_label = (
                 "Underdamped"
                 if overshoot_pct > 3
@@ -1090,16 +1190,17 @@ class RealtimeLeadLagApp(QtWidgets.QMainWindow):
             self.last_snap_summary = (
                 f"Tipe Respon: {resp_label} | Tr (10-90%): {rise_time:.3f}s | "
                 f"Ts (±2%): {settling_time:.3f}s | Overshoot: {overshoot_pct:.2f}% "
-                f"(Peak: {max_rpm:.1f} RPM) | e_ss: {ess:.2f} RPM"
+                f"(Peak: {max_rpm:.1f} RPM) | e_ss: {ess:.2f} RPM | |z|_max: {max_z:.4f}"
             )
 
             analysis_text = (
                 f"<b>Hasil Analisis Snapshot Terperinci:</b><br>"
-                f"- <b>Tipe Respon:</b> {resp_label}<br>"
-                f"- <b>Rise Time (Tr 10%-90%):</b> <span style='color:#0044cc;'><b>{rise_time:.3f} detik</b></span> | "
-                f"- <b>Settling Time (Ts ±2%):</b> <span style='color:#0044cc;'><b>{settling_time:.3f} detik</b></span><br>"
-                f"- <b>Overshoot:</b> <span style='color:#cc0000;'><b>{overshoot_pct:.2f}%</b></span> (Peak: {max_rpm:.1f} RPM) | "
-                f"- <b>Steady-State Error (e_ss):</b> <span style='color:#006600;'><b>{ess:.2f} RPM</b></span>"
+                f"- <b>Tipe Respon:</b> {resp_label} | "
+                f"- <b>|z|_max (Root Locus):</b> <span style='color:#7c3aed;'><b>{max_z:.4f}</b></span><br>"
+                f"- <b>Rise Time (tr 10%-90%):</b> <span style='color:#0044cc;'><b>{rise_time:.3f} detik</b></span> | "
+                f"- <b>Settling Time (ts ±2%):</b> <span style='color:#0044cc;'><b>{settling_time:.3f} detik</b></span><br>"
+                f"- <b>Overshoot (%OS):</b> <span style='color:#cc0000;'><b>{overshoot_pct:.2f}%</b></span> (Peak: {max_rpm:.1f} RPM) | "
+                f"- <b>Steady-State Error (ess):</b> <span style='color:#006600;'><b>{ess:.2f} RPM</b></span>"
             )
             self.analysis_label.setText(analysis_text)
             self.analyze_empirical_stability()
