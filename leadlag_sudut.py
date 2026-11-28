@@ -6,7 +6,7 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 import serial
 
-# --- KONFIGURASI SERIAL & PARAMETER PLANT POSISI SUDUT ---
+# --- KONFIGURASI SERIAL & PARAMETER PLANT POSISI SUDUT (SINKRON DENGAN ARDUINO) ---
 SERIAL_PORT = "COM12"
 BAUD_RATE = 115200
 
@@ -14,11 +14,22 @@ TS = 0.01
 K_PLANT = 3.4731
 TAU = 0.0410
 
-# Model kecepatan orde-1 diskrit: G_w(z) = B0 / (z - A1)
-A1 = np.exp(-TS / TAU)
-B0 = K_PLANT * (1.0 - A1)
+# Parameter aktuator & enkoder sinkron dengan program Arduino (LeadLag_Position_Sudut_v3.ino)
+PPR_4X = 416.0
+PWM_MIN = 25.0
+PWM_MAX_CTRL = 130.0
+PWM_SLEW_STEP = 8.0
+ANGLE_DEADBAND_DEG = 1.0
 
-# Model posisi sudut (integrator ZOH: G_int(z) = TS / (z - 1)) -> G_theta(z) = G_w(z) * TS / (z - 1)
+# Model kecepatan orde-1 diskrit (konversi RPM -> deg/s dikali 6.0): G_w(z) = B0 / (z - A1)
+K_PLANT_DEG = K_PLANT * 6.0   # 1 RPM = 360 deg / 60 s = 6 deg/s
+A1 = float(np.exp(-TS / TAU))
+B0 = K_PLANT_DEG * (1.0 - A1)
+
+# Diskretisasi Zero-Order Hold (ZOH) eksak untuk plant posisi G_pos(s) = K_deg / (s*(tau*s + 1)):
+# G_pos(z) = (B0_POS_ZOH * z + B1_POS_ZOH) / ((z - 1) * (z - A1))
+B0_POS_ZOH = K_PLANT_DEG * (TS - TAU * (1.0 - A1))
+B1_POS_ZOH = K_PLANT_DEG * (TAU * (1.0 - A1) - TS * A1)
 
 
 def open_serial_port(port, baud):
@@ -43,13 +54,15 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         )
         self.resize(1340, 980)
 
-        # Parameter default Kompensator Lead-Lag untuk Posisi Sudut (deg)
-        self.target_deg_val = 90.0
-        self.kc_val = 1.50
-        self.t1_val = TAU
-        self.alpha_val = 0.35
-        self.t2_val = 0.1200
-        self.beta_val = 8.0
+        # Parameter default sinkron dengan LeadLag_Position_Sudut.ino
+        self.target_deg_val = 0.0
+        self.kc_val = 1.20
+        self.t1_val = 0.0410
+        self.alpha_val = 0.55
+        self.t2_val = 0.1500
+        self.beta_val = 3.0
+        self.init_alpha_val = 0.55
+        self.init_beta_val = 3.0
         self.active_mode_val = "LEADLAG"
 
         # Parameter Auto-Tuning (Frekuensi & Phase Margin)
@@ -62,6 +75,10 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         self.last_emp_summary = "Belum dianalisis"
         self.last_rl_summary = "Belum dianalisis"
         self.last_snap_summary = "Belum ada snapshot"
+
+        # Baseline untuk evaluasi step response tanpa bias posisi awal
+        self.step_init_deg = 0.0
+        self.step_target_deg = 0.0
 
         central_widget = QtWidgets.QWidget()
         self.setCentralWidget(central_widget)
@@ -94,11 +111,11 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         self.update_root_locus_plot()
 
     @staticmethod
-    def calculate_step_metrics(sp_list, deg_list, dt=TS):
+    def calculate_step_metrics(sp_list, deg_list, dt=TS, forced_init_deg=None):
         """Menghitung metrik kinerja posisi sudut (deg): tr, %OS, ts, ess, ss_val, max_deg."""
         sp = float(sp_list[-1])
         deg_arr = np.array(deg_list, dtype=float)
-        init_val = float(deg_arr[0])
+        init_val = float(forced_init_deg) if forced_init_deg is not None else float(deg_arr[0])
         delta_sp = sp - init_val
 
         tail_len = min(25, len(deg_arr))
@@ -116,7 +133,7 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
                 overshoot_pct = max(0.0, ((sp - peak_val) / abs(delta_sp)) * 100.0)
 
             ss_delta = ss_val - init_val
-            if abs(ss_delta) > 0.5:
+            if abs(ss_delta) > 0.5 and abs(delta_sp) > 0.5:
                 prog = (deg_arr - init_val) / ss_delta
                 t_10, t_90 = None, None
                 for i, p_val in enumerate(prog):
@@ -134,7 +151,7 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             overshoot_pct = 0.0
             rise_time = 0.0
 
-        band = max(0.02 * abs(ss_val - init_val), 1.0)
+        band = max(0.02 * abs(ss_val - init_val), ANGLE_DEADBAND_DEG)
         settling_idx = len(deg_arr) - 1
         for i in range(len(deg_arr) - 1, -1, -1):
             if abs(deg_arr[i] - ss_val) > band:
@@ -162,9 +179,14 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         ctrl_group.setStyleSheet("QGroupBox { font-weight: bold; font-size: 12.5px; }")
         ctrl_vbox = QtWidgets.QVBoxLayout(ctrl_group)
 
-        # Baris 1: Preset Cepat & Auto-Tuning Sistematis
+        # Baris 1: Preset Cepat (termasuk Mode P) & Auto-Tuning Sistematis
         auto_row = QtWidgets.QHBoxLayout()
         auto_row.addWidget(QtWidgets.QLabel("<b>Preset Mode:</b>"))
+
+        btn_preset_p = QtWidgets.QPushButton("P")
+        btn_preset_p.setStyleSheet("background-color: #4b5563; color: white; font-weight: bold; padding: 4px 10px;")
+        btn_preset_p.clicked.connect(lambda: self.apply_preset("P"))
+        auto_row.addWidget(btn_preset_p)
 
         btn_preset_lead = QtWidgets.QPushButton("Lead")
         btn_preset_lead.setStyleSheet("background-color: #2563eb; color: white; font-weight: bold; padding: 4px 10px;")
@@ -192,8 +214,9 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         auto_row.addWidget(self.in_pm)
 
         self.combo_auto_type = QtWidgets.QComboBox()
-        self.combo_auto_type.addItems(["LEADLAG", "LEAD", "LAG"])
+        self.combo_auto_type.addItems(["LEADLAG", "LEAD", "LAG", "P"])
         self.combo_auto_type.setCurrentText(self.auto_mode_val)
+        self.combo_auto_type.currentTextChanged.connect(self.on_mode_combo_changed)
         auto_row.addWidget(self.combo_auto_type)
 
         btn_auto_tune = QtWidgets.QPushButton("Hitung Otomatis Lead-Lag")
@@ -210,7 +233,7 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         input_row = QtWidgets.QHBoxLayout()
 
         input_row.addWidget(QtWidgets.QLabel("<b>Target Sudut (deg):</b>"))
-        self.in_t1_deg = QtWidgets.QLineEdit(str(self.target_deg_val))
+        self.in_t1_deg = QtWidgets.QLineEdit("90.0")
         self.in_t1_deg.setMaximumWidth(65)
         input_row.addWidget(self.in_t1_deg)
 
@@ -248,6 +271,14 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         )
         self.btn_exec_comp.clicked.connect(self.execute_compensator_and_predict)
         input_row.addWidget(self.btn_exec_comp)
+
+        self.btn_stop_motor = QtWidgets.QPushButton("STOP MOTOR (0)")
+        self.btn_stop_motor.setStyleSheet(
+            "background-color: #dc2626; color: #ffffff; font-weight: bold;"
+            " font-size: 12px; padding: 7px 12px;"
+        )
+        self.btn_stop_motor.clicked.connect(self.emergency_stop_motor)
+        input_row.addWidget(self.btn_stop_motor)
 
         self.btn_jump_rl = QtWidgets.QPushButton("Lihat Grafik Root Locus ->")
         self.btn_jump_rl.setStyleSheet(
@@ -622,6 +653,35 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
 
         layout.addWidget(grp_rl, stretch=4)
 
+    def _effective_ab(self, mode, alpha, beta):
+        m = (mode or "LEADLAG").strip().upper()
+        if m == "LEAD":
+            return float(alpha), 1.0
+        if m == "LAG":
+            return 1.0, float(beta)
+        if m == "P":
+            return 1.0, 1.0
+        return float(alpha), float(beta)
+
+    def on_mode_combo_changed(self, new_mode):
+        m = (new_mode or "LEADLAG").strip().upper()
+        if m not in ("LEADLAG", "LEAD", "LAG", "P"):
+            m = "LEADLAG"
+        self.active_mode_val = m
+        kc, t1, alpha, t2, beta = self._read_current_setting_params()
+        if 0.0 < alpha < 1.0:
+            self.init_alpha_val = alpha
+        if beta > 1.0:
+            self.init_beta_val = beta
+        eff_a, eff_b = self._effective_ab(m, self.init_alpha_val, self.init_beta_val)
+        self.kc_val = kc if kc > 0.0 else 1.20
+        self.t1_val = t1 if t1 > 0.0 else TAU
+        self.alpha_val = eff_a
+        self.t2_val = t2 if t2 > 0.0 else 0.1500
+        self.beta_val = eff_b
+        self.sync_inputs_from_state()
+        self.update_root_locus_plot()
+
     def auto_tune_lead_lag(self):
         try:
             wc = float(self.in_wc.text())
@@ -638,48 +698,57 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             )
             return
 
-        mode = self.combo_auto_type.currentText()
+        mode = self.combo_auto_type.currentText().strip().upper()
+        self.active_mode_val = mode
 
-        # Plant posisi kontinu: G_theta(s) = K_plant / (s * (tau*s + 1))
         s_jw = 1j * wc
-        g_pos_jw = K_PLANT / (s_jw * (TAU * s_jw + 1.0))
+        g_pos_jw = K_PLANT_DEG / (s_jw * (TAU * s_jw + 1.0))
 
         phase_plant_deg = np.degrees(np.angle(g_pos_jw))
         needed_phase_deg = pm_deg - 180.0 - phase_plant_deg + 8.0
 
         t1 = TAU
 
-        if mode == "LEAD":
+        if mode == "P":
+            alpha = 1.0
+            t2 = 0.1500
+            beta = 1.0
+        elif mode == "LEAD":
             phi_lead_deg = float(np.clip(needed_phase_deg, 5.0, 55.0))
             sin_phi = np.sin(np.radians(phi_lead_deg))
             alpha = float(np.clip((1.0 - sin_phi) / (1.0 + sin_phi), 0.12, 0.90))
-            t2 = 0.1200
+            t2 = 0.1500
             beta = 1.0
         elif mode == "LAG":
             alpha = 1.0
-            t2 = float(np.clip(8.0 / wc, 0.05, 0.50))
-            beta = float(np.clip(1.0 + max(0.0, needed_phase_deg) * 0.25, 4.0, 15.0))
+            t2 = float(np.clip(2.0 / wc, 0.08, 0.25))
+            beta = 3.0
         else:
             phi_lead_deg = float(np.clip(needed_phase_deg + 6.0, 10.0, 52.0))
             sin_phi = np.sin(np.radians(phi_lead_deg))
             alpha = float(np.clip((1.0 - sin_phi) / (1.0 + sin_phi), 0.15, 0.85))
-            t2 = float(np.clip(8.0 / wc, 0.05, 0.40))
-            beta = 8.0
+            t2 = float(np.clip(2.0 / wc, 0.08, 0.25))
+            beta = 3.0
 
         lead_jw = (t1 * s_jw + 1.0) / (alpha * t1 * s_jw + 1.0)
         lag_jw = (t2 * s_jw + 1.0) / (beta * t2 * s_jw + 1.0)
         mag_unscaled = abs(lead_jw * lag_jw * g_pos_jw)
 
+        pwm_slope = max((PWM_MAX_CTRL - PWM_MIN) / 254.0, 0.05)
         if mag_unscaled > 1e-6:
-            kc = float(np.clip(1.0 / mag_unscaled, 0.10, 2.50))
+            kc = float(np.clip((1.0 / mag_unscaled) / pwm_slope, 0.20, 25.0))
         else:
-            kc = 0.80
+            kc = 1.20
 
         self.kc_val = round(kc, 4)
         self.t1_val = round(t1, 4)
         self.alpha_val = round(alpha, 4)
         self.t2_val = round(t2, 4)
         self.beta_val = round(beta, 4)
+        if 0.0 < self.alpha_val < 1.0:
+            self.init_alpha_val = self.alpha_val
+        if self.beta_val > 1.0:
+            self.init_beta_val = self.beta_val
 
         self.sync_inputs_from_state()
         self.update_root_locus_plot()
@@ -697,17 +766,82 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             f"Klik 'Kirim ke Arduino & Eksekusi Prediksi Root Locus' untuk menjalankan ke motor.",
         )
 
-    def apply_preset(self, mode):
-        if mode == "LEAD":
-            self.kc_val, self.t1_val, self.alpha_val, self.t2_val, self.beta_val = 1.60, TAU, 0.35, 0.1200, 1.0
-        elif mode == "LAG":
-            self.kc_val, self.t1_val, self.alpha_val, self.t2_val, self.beta_val = 1.40, TAU, 1.00, 0.1200, 8.0
-        else:
-            self.kc_val, self.t1_val, self.alpha_val, self.t2_val, self.beta_val = 1.50, TAU, 0.35, 0.1200, 8.0
+    def _read_current_setting_params(self):
+        """Mengambil parameter setting kompensator saat ini dari input Tab 1 (atau state jika belum valid)."""
+        try:
+            kc = float(self.in_t1_kc.text())
+            t1 = float(self.in_t1_t1.text())
+            alpha = float(self.in_t1_alpha.text())
+            t2 = float(self.in_t1_t2.text())
+            beta = float(self.in_t1_beta.text())
+            if kc < 0 or t1 < 0 or alpha <= 0 or t2 < 0 or beta <= 0:
+                raise ValueError("Invalid bounds")
+            return kc, t1, alpha, t2, beta
+        except ValueError:
+            kc = self.kc_val if self.kc_val > 0 else 1.20
+            t1 = self.t1_val if self.t1_val > 0 else 0.0410
+            alpha = self.alpha_val if (0 < self.alpha_val < 1.0) else 0.55
+            t2 = self.t2_val if self.t2_val > 0 else 0.1500
+            beta = self.beta_val if self.beta_val > 1.0 else 3.0
+            return kc, t1, alpha, t2, beta
 
-        self.active_mode_val = mode
+    def apply_preset(self, mode):
+        m = mode.strip().upper()
+        kc, t1, alpha, t2, beta = self._read_current_setting_params()
+
+        if 0.0 < alpha < 1.0:
+            self.init_alpha_val = alpha
+        elif not hasattr(self, "init_alpha_val") or not (0.0 < self.init_alpha_val < 1.0):
+            self.init_alpha_val = 0.55
+
+        if beta > 1.0:
+            self.init_beta_val = beta
+        elif not hasattr(self, "init_beta_val") or self.init_beta_val <= 1.0:
+            self.init_beta_val = 3.0
+
+        init_kc = kc if kc > 0.0 else 1.20
+        init_t1 = t1 if t1 > 0.0 else 0.0410
+        init_t2 = t2 if t2 > 0.0 else 0.1500
+
+        if m == "P":
+            self.kc_val, self.t1_val, self.alpha_val, self.t2_val, self.beta_val = (
+                init_kc, init_t1, 1.00, init_t2, 1.00
+            )
+        elif m == "LEAD":
+            self.kc_val, self.t1_val, self.alpha_val, self.t2_val, self.beta_val = (
+                init_kc, init_t1, self.init_alpha_val, init_t2, 1.00
+            )
+        elif m == "LAG":
+            self.kc_val, self.t1_val, self.alpha_val, self.t2_val, self.beta_val = (
+                init_kc, init_t1, 1.00, init_t2, self.init_beta_val
+            )
+        else:
+            m = "LEADLAG"
+            self.kc_val, self.t1_val, self.alpha_val, self.t2_val, self.beta_val = (
+                init_kc, init_t1, self.init_alpha_val, init_t2, self.init_beta_val
+            )
+
+        self.active_mode_val = m
+        self.combo_auto_type.blockSignals(True)
+        self.combo_auto_type.setCurrentText(m)
+        self.combo_auto_type.blockSignals(False)
+
         self.sync_inputs_from_state()
         self.update_root_locus_plot()
+
+        if ser and ser.is_open:
+            try:
+                ser.write(f"M:{m}\n".encode("utf-8"))
+                ser.flush()
+                QtCore.QThread.msleep(10)
+                cmd = (
+                    f"SET,{self.target_deg_val:.2f},{self.kc_val:.4f},{self.t1_val:.4f},"
+                    f"{self.alpha_val:.4f},{self.t2_val:.4f},{self.beta_val:.4f}\n"
+                )
+                ser.write(cmd.encode("utf-8"))
+                ser.flush()
+            except Exception:
+                pass
 
     def sync_inputs_from_state(self):
         self.in_t1_kc.setText(str(self.kc_val))
@@ -742,12 +876,22 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             )
             return
 
+        deg_sp = float(np.clip(deg_sp, -3600.0, 3600.0))
         self.target_deg_val = deg_sp
         self.kc_val = kc
         self.t1_val = t1
         self.alpha_val = alpha
         self.t2_val = t2
         self.beta_val = beta
+        if 0.0 < alpha < 1.0:
+            self.init_alpha_val = alpha
+        if beta > 1.0:
+            self.init_beta_val = beta
+        self.active_mode_val = self.combo_auto_type.currentText().strip().upper()
+
+        # Rekam sudut awal aktual sebagai baseline step response baru
+        self.step_init_deg = float(self.deg_data[-1]) if len(self.deg_data) > 0 else 0.0
+        self.step_target_deg = deg_sp
 
         self.sync_inputs_from_state()
 
@@ -760,12 +904,16 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         self.update_root_locus_plot()
 
         self.reset_all_graphs(
-            f"Eksekusi Posisi Lead-Lag: Target={deg_sp:.1f} deg | Kc={kc}, T1={t1}, alpha={alpha}, T2={t2}, beta={beta}"
+            f"Eksekusi [{self.active_mode_val}] Target={deg_sp:.1f} deg | Kc={kc}, T1={t1}, alpha={alpha}, T2={t2}, beta={beta}",
+            preserve_step_baseline=True,
         )
 
         if ser and ser.is_open:
-            cmd = f"SET,{deg_sp:.2f},{kc:.6f},{t1:.6f},{alpha:.6f},{t2:.6f},{beta:.6f}\n"
             try:
+                ser.write(f"M:{self.active_mode_val}\n".encode("utf-8"))
+                ser.flush()
+                QtCore.QThread.msleep(15)
+                cmd = f"SET,{deg_sp:.2f},{kc:.4f},{t1:.4f},{alpha:.4f},{t2:.4f},{beta:.4f}\n"
                 ser.write(cmd.encode("utf-8"))
                 ser.flush()
             except Exception as e:
@@ -815,7 +963,7 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         ess = abs(target_sp - y_ss)
         ref_span = max(abs(target_sp - y[0]), 15.0)
 
-        if np.max(np.abs(y - target_sp)) > ref_span * 2.2 or std_tail > 12.0:
+        if np.max(np.abs(y - target_sp)) > ref_span * 2.2 or (std_tail > 12.0 and ess > ANGLE_DEADBAND_DEG * 2.0):
             if len(peak_indices) >= 3 and (abs(y[peak_indices[-1]] - y_ss) > abs(y[peak_indices[0]] - y_ss) * 1.05):
                 status_plain = "TIDAK STABIL (Amplitudo Osilasi Sudut Membesar / Divergen)"
                 status_html = "<span style='color:#dc2626;'>TIDAK STABIL (Amplitudo Osilasi Sudut Membesar / Divergen)</span>"
@@ -862,11 +1010,25 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
 
     def on_manual_comp_update(self):
         try:
-            self.kc_val = float(self.in_kc.text())
-            self.t1_val = float(self.in_t1.text())
-            self.alpha_val = float(self.in_alpha.text())
-            self.t2_val = float(self.in_t2.text())
-            self.beta_val = float(self.in_beta.text())
+            kc = float(self.in_kc.text())
+            t1 = float(self.in_t1.text())
+            alpha = float(self.in_alpha.text())
+            t2 = float(self.in_t2.text())
+            beta = float(self.in_beta.text())
+            if kc < 0 or t1 < 0 or alpha <= 0 or t2 < 0 or beta <= 0:
+                raise ValueError("Invalid bounds")
+
+            if 0.0 < alpha < 1.0:
+                self.init_alpha_val = alpha
+            if beta > 1.0:
+                self.init_beta_val = beta
+
+            eff_a, eff_b = self._effective_ab(self.active_mode_val, alpha, beta)
+            self.kc_val = kc
+            self.t1_val = t1
+            self.alpha_val = eff_a
+            self.t2_val = t2
+            self.beta_val = eff_b
 
             self.sync_inputs_from_state()
             self.update_root_locus_plot()
@@ -885,21 +1047,25 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         a1 = (ts - (2.0 * tb)) / den
         return np.array([b0, b1]), np.array([1.0, a1])
 
-    def compute_closed_loop_poly(self, kc, t1, alpha, t2, beta):
-        """Polinomial karakteristik loop tertutup posisi sudut di bidang-z:
-        1 + C(z) * G_w(z) * G_int(z) = 0, dengan G_int(z) = TS / (z - 1).
+    def compute_closed_loop_poly(self, kc, t1, alpha, t2, beta, mode=None):
+        """Polinomial karakteristik loop tertutup posisi sudut di bidang-z
+        dengan memperhitungkan mode aktif (LEADLAG, LEAD, LAG, P) dan skala aktuator PWM.
         """
-        num_lead, den_lead = self.tustin_block_coeffs(t1, alpha * t1, TS)
-        num_lag, den_lag = self.tustin_block_coeffs(t2, beta * t2, TS)
+        eff_alpha, eff_beta = self._effective_ab(mode or self.active_mode_val, alpha, beta)
+        num_lead, den_lead = self.tustin_block_coeffs(t1, eff_alpha * t1, TS)
+        num_lag, den_lag = self.tustin_block_coeffs(t2, eff_beta * t2, TS)
 
-        num_comp = kc * np.convolve(num_lead, num_lag)
+        # Skala linear aktual map(magInput, 1..255, PWM_MIN..PWM_MAX_CTRL) pada Arduino
+        pwm_slope = max((PWM_MAX_CTRL - PWM_MIN) / 254.0, 0.05)
+        k_eff = float(kc) * pwm_slope
+
+        num_comp = k_eff * np.convolve(num_lead, num_lag)
         den_comp = np.convolve(den_lead, den_lag)
 
-        # G_pos(z) = (B0 * TS) / ((z - A1) * (z - 1))
+        # Plant posisi diskrit ZOH eksak: G_pos(z) = (B0_POS_ZOH*z + B1_POS_ZOH) / ((z - A1)*(z - 1))
         den_pos = np.convolve([1.0, -A1], [1.0, -1.0])
-        num_pos = np.array([B0 * TS])
+        num_pos = np.array([B0_POS_ZOH, B1_POS_ZOH])
 
-        # Samakan panjang orde pembilang & penyebut loop terbuka
         num_open = np.convolve(num_comp, num_pos)
         den_open = np.convolve(den_comp, den_pos)
 
@@ -911,6 +1077,8 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             den_open = np.pad(den_open, (-diff_len, 0), mode="constant")
 
         poly_cl = den_open + num_open_padded
+        if len(poly_cl) > 0 and abs(poly_cl[0]) > 1e-12:
+            poly_cl = poly_cl / poly_cl[0]
         return poly_cl, num_comp
 
     def update_root_locus_plot(self):
@@ -921,7 +1089,8 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             self.t2_val,
             self.beta_val,
         )
-        poly_z, num_comp = self.compute_closed_loop_poly(kc, t1, alpha, t2, beta)
+        eff_alpha, eff_beta = self._effective_ab(self.active_mode_val, alpha, beta)
+        poly_z, num_comp = self.compute_closed_loop_poly(kc, t1, alpha, t2, beta, mode=self.active_mode_val)
         roots = np.roots(poly_z)
         zeros_comp = np.roots(num_comp)
         magnitudes = np.abs(roots)
@@ -931,7 +1100,7 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         locus_pts = []
         k_max_sweep = max(3.0, kc * 2.5)
         for k_s in np.linspace(0.01, k_max_sweep, 140):
-            p_k, _ = self.compute_closed_loop_poly(k_s, t1, alpha, t2, beta)
+            p_k, _ = self.compute_closed_loop_poly(k_s, t1, alpha, t2, beta, mode=self.active_mode_val)
             for r in np.roots(p_k):
                 locus_pts.append({"pos": (r.real, r.imag)})
 
@@ -978,9 +1147,10 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         else:
             char_pred = "Overdamped / Monotonik (tanpa osilasi)"
 
+        pwm_slope = max((PWM_MAX_CTRL - PWM_MIN) / 254.0, 0.05)
         detail_lines = [
-            f"POLE LOOP TERTUTUP POSISI SUDUT LEAD-LAG (A1={A1:.4f}, B0={B0:.4f}, Ts={TS}s)",
-            f"Kc={kc}, T1={t1}, alpha={alpha}, T2={t2}, beta={beta}",
+            f"POLE LOOP TERTUTUP POSISI ZOH [{self.active_mode_val}] (A1={A1:.4f}, b0={B0_POS_ZOH:.5f}, b1={B1_POS_ZOH:.5f}, Ts={TS}s)",
+            f"Kc={kc}, T1={t1}, alpha_eff={eff_alpha}, T2={t2}, beta_eff={eff_beta} | PWM_MIN={int(PWM_MIN)}, slope={pwm_slope:.4f}",
             "-" * 64,
         ]
         for idx, (r, mag) in enumerate(zip(roots, magnitudes), start=1):
@@ -1000,14 +1170,14 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
 
         self.last_rl_summary = (
             f"{status_plain} | |z|_max = {max_z:.4f} | Prediksi: {char_pred} "
-            f"(Kc={kc}, T1={t1}, alpha={alpha}, T2={t2}, beta={beta})"
+            f"(Mode={self.active_mode_val}, Kc={kc}, T1={t1}, alpha={eff_alpha}, T2={t2}, beta={eff_beta})"
         )
 
         summary_html = (
-            f"<b>Prediksi Kestabilan Root Locus Posisi:</b> {status_html} | "
+            f"<b>Prediksi Kestabilan Root Locus Posisi [{self.active_mode_val}]:</b> {status_html} | "
             f"<b>|z|_max:</b> {max_z:.4f} | "
             f"<b>Prediksi Karakteristik Respon:</b> {char_pred} "
-            f"<i>(Kc={kc}, alpha={alpha}, beta={beta})</i>"
+            f"<i>(Kc={kc}, alpha={eff_alpha}, beta={eff_beta})</i>"
         )
 
         self.rl_summary_label.setText(summary_html)
@@ -1038,7 +1208,7 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
                 f_txt.write("=== LAPORAN ANALISIS RESPON & KESTABILAN POSISI SUDUT KOMPENSATOR LEAD-LAG ===\n")
                 f_txt.write(f"Waktu Cetak : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
                 f_txt.write(
-                    f"Parameter   : Target={self.target_deg_val} deg, "
+                    f"Parameter   : Mode={self.active_mode_val}, Target={self.target_deg_val} deg, "
                     f"Kc={self.kc_val}, T1={self.t1_val}, alpha={self.alpha_val}, "
                     f"T2={self.t2_val}, beta={self.beta_val}, Ts={TS}s\n\n"
                 )
@@ -1063,12 +1233,16 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, "Gagal Menyimpan", f"Error: {e}")
 
-    def reset_all_graphs(self, info_msg="Arduino Direset - Memulai Ulang..."):
+    def reset_all_graphs(self, info_msg="Arduino Direset - Memulai Ulang...", preserve_step_baseline=False):
         self.x_data.clear()
         self.sp_data.clear()
         self.deg_data.clear()
         self.pwm_data.clear()
         self.counter = 0
+
+        if not preserve_step_baseline:
+            self.step_init_deg = 0.0
+            self.step_target_deg = 0.0
 
         self.curve_rt_sp.setData([], [])
         self.curve_rt_deg.setData([], [])
@@ -1084,9 +1258,29 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             f"Status: {info_msg} | Tipe Respon: - | tr: - | %OS: - | ts: - | ess: - | |z|_max: {self.current_max_z:.4f}"
         )
 
-    def trigger_arduino_reset(self):
-        self.reset_all_graphs("Mereset Arduino...")
+    def emergency_stop_motor(self):
+        self.kc_val = 0.0
+        self.in_t1_kc.setText("0.0")
+        self.in_kc.setText("0.0")
+        self.update_root_locus_plot()
         if ser and ser.is_open:
+            try:
+                ser.write(b"STOP\n")
+                ser.flush()
+            except Exception:
+                pass
+        self.info_label.setText(
+            f"Status: MOTOR DIHENTIKAN (STOP) | Kc=0.0 | |z|_max: {self.current_max_z:.4f}"
+        )
+
+    def trigger_arduino_reset(self):
+        self.reset_all_graphs("Mereset Arduino...", preserve_step_baseline=False)
+        if ser and ser.is_open:
+            try:
+                ser.write(b"RST\n")
+                ser.flush()
+            except Exception:
+                pass
             ser.setDTR(False)
             QtCore.QThread.msleep(100)
             ser.reset_input_buffer()
@@ -1103,7 +1297,15 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
                 continue
 
             if "Mode Aktif" in line or "Mode:" in line:
-                self.reset_all_graphs(f"Arduino Reset Terdeteksi ({line})")
+                self.reset_all_graphs(f"Arduino Reset Terdeteksi ({line})", preserve_step_baseline=False)
+                m_mode = re.search(r"Mode Aktif:\s*([A-Za-z0-9_-]+)", line)
+                if m_mode:
+                    parsed_m = m_mode.group(1).strip().upper()
+                    if parsed_m in ("LEADLAG", "LEAD", "LAG", "P"):
+                        self.active_mode_val = parsed_m
+                        self.combo_auto_type.blockSignals(True)
+                        self.combo_auto_type.setCurrentText(parsed_m)
+                        self.combo_auto_type.blockSignals(False)
                 m_kc = re.search(r"Kc:\s*([-+]?\d*\.?\d+)", line)
                 m_t1 = re.search(r"T1:\s*([-+]?\d*\.?\d+)", line)
                 m_al = re.search(r"alpha:\s*([-+]?\d*\.?\d+)", line)
@@ -1125,6 +1327,19 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
                     sp = float(parts[0])
                     deg = float(parts[1])
                     pwm = float(parts[2]) if len(parts) >= 3 else 0.0
+                    if len(parts) >= 4:
+                        m_tele = parts[3].strip().upper()
+                        if m_tele in ("LEADLAG", "LEAD", "LAG", "P") and m_tele != self.active_mode_val:
+                            self.active_mode_val = m_tele
+                            self.combo_auto_type.blockSignals(True)
+                            self.combo_auto_type.setCurrentText(m_tele)
+                            self.combo_auto_type.blockSignals(False)
+                            self.update_root_locus_plot()
+                        elif m_tele == "STOP" and self.kc_val != 0.0:
+                            self.kc_val = 0.0
+                            self.in_t1_kc.setText("0.0")
+                            self.in_kc.setText("0.0")
+                            self.update_root_locus_plot()
 
                     self.counter += 1
                     self.x_data.append(self.counter)
@@ -1145,13 +1360,17 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             self.curve_rt_deg.setData(self.x_data, self.deg_data)
 
             if len(self.deg_data) > 15:
-                metrics = self.calculate_step_metrics(self.sp_data, self.deg_data, TS)
+                metrics = self.calculate_step_metrics(
+                    self.sp_data,
+                    self.deg_data,
+                    TS,
+                    forced_init_deg=self.step_init_deg,
+                )
                 current_sp = metrics["sp"]
                 current_deg = float(self.deg_data[-1])
                 current_pwm = int(self.pwm_data[-1]) if len(self.pwm_data) > 0 else 0
                 max_deg = metrics["max_deg"]
                 max_idx = metrics["max_idx"]
-                steady_deg = metrics["ss_val"]
                 rise_time = metrics["tr"]
                 overshoot_pct = metrics["os_pct"]
                 settling_time = metrics["ts"]
@@ -1172,7 +1391,7 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
                     resp_type = "Critically Damped / Stabil"
 
                 self.info_label.setText(
-                    f"Status: Berjalan | Sudut: <b>{current_deg:.2f}°</b> | PWM: <b>{current_pwm}</b> | "
+                    f"Status: Berjalan [{self.active_mode_val}] | Sudut: <b>{current_deg:.2f}°</b> | PWM: <b>{current_pwm}</b> | "
                     f"Tipe: <span style='color:#0044cc;'>{resp_type}</span> | "
                     f"tr: <span style='color:#1d4ed8;'>{rise_time:.3f}s</span> | "
                     f"%OS: <span style='color:#cc0000;'>{overshoot_pct:.2f}%</span> | "
@@ -1189,11 +1408,15 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             self.curve_cap_sp.setData(self.x_data, self.sp_data)
             self.curve_cap_deg.setData(self.x_data, self.deg_data)
 
-            metrics = self.calculate_step_metrics(self.sp_data, self.deg_data, TS)
+            metrics = self.calculate_step_metrics(
+                self.sp_data,
+                self.deg_data,
+                TS,
+                forced_init_deg=self.step_init_deg,
+            )
             sp = metrics["sp"]
             max_deg = metrics["max_deg"]
             max_idx = metrics["max_idx"]
-            ss_val = metrics["ss_val"]
             rise_time = metrics["tr"]
             overshoot_pct = metrics["os_pct"]
             settling_time = metrics["ts"]
@@ -1209,13 +1432,13 @@ class RealtimeLeadLagPositionApp(QtWidgets.QMainWindow):
             )
 
             self.last_snap_summary = (
-                f"Tipe Respon: {resp_label} | Tr (10-90%): {rise_time:.3f}s | "
+                f"Mode: {self.active_mode_val} | Tipe Respon: {resp_label} | Tr (10-90%): {rise_time:.3f}s | "
                 f"Ts (±2%): {settling_time:.3f}s | Overshoot: {overshoot_pct:.2f}% "
                 f"(Peak: {max_deg:.1f} deg) | e_ss: {ess:.2f} deg | |z|_max: {max_z:.4f}"
             )
 
             analysis_text = (
-                f"<b>Hasil Analisis Snapshot Posisi Sudut:</b><br>"
+                f"<b>Hasil Analisis Snapshot Posisi Sudut [{self.active_mode_val}]:</b><br>"
                 f"- <b>Tipe Respon:</b> {resp_label} | "
                 f"- <b>|z|_max (Root Locus):</b> <span style='color:#7c3aed;'><b>{max_z:.4f}</b></span><br>"
                 f"- <b>Rise Time (tr 10%-90%):</b> <span style='color:#0044cc;'><b>{rise_time:.3f} detik</b></span> | "
