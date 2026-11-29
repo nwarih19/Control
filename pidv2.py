@@ -8,7 +8,7 @@ import serial
 SERIAL_PORT = "COM12"  # Sesuaikan port COM Arduino Anda
 BAUD_RATE = 115200
 TS = 0.01  # Waktu pensampelan 10 ms
-SETTLING_TOL = 0.04  # Toleransi Settling Time ±4% (0.04 = ±4%)
+SETTLING_TOL = 0.05  # Toleransi Settling Time ±4% (0.04 = ±4%)
 
 try:
   ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=0.01)
